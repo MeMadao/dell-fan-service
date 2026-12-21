@@ -61,7 +61,7 @@ Settings are in `/etc/dell-fan-service.conf`:
 
 | Option | Default | Description |
 |---|---|---|
-| `ZONES` | `"0:low 70:bios 80:high"` | `THRESHOLD:MODE` zones; modes are `low`, `high`, `bios` or a pwm value `1..255` |
+| `ZONES` | `"0:low 70:bios 80:high"` | `THRESHOLD:MODE` zones; modes are `low`, `high`, `bios` or a pwm value `64..255` (rounded by the driver: up to 191 is `low`, above is `high`) |
 | `HYST` | `8` | degrees C to cool below the threshold before switching to a lower zone |
 | `INTERVAL` | `10` | polling interval, seconds |
 | `LOW_MAX_RPM` | `1600` | if the fan is faster than this in `low`, the state is applied again (`0` disables the check) |

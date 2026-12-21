@@ -9,7 +9,7 @@
 
 set -o pipefail
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 PROG="dell-fan-service"
 
 CONFIG="${DFS_CONFIG:-/etc/dell-fan-service.conf}"
@@ -29,6 +29,8 @@ TEMP_SENSOR=""
 
 PWM_LOW=128
 PWM_HIGH=255
+# The driver rounds pwm1 to the nearest state; lower values round to "off".
+PWM_MIN=64
 
 # ---- runtime state ----------------------------------------------------------
 FAN=""            # dell_smm hwmon directory
@@ -120,8 +122,8 @@ parse_zones() {
             off|0)
                 warn "zone '$item': stopping the fan is not allowed"; return 1 ;;
             *)
-                if ! is_uint "$m" || [ "$m" -gt 255 ]; then
-                    warn "zone '$item': mode must be low, high, bios or 1..255"; return 1
+                if ! is_uint "$m" || [ "$m" -lt "$PWM_MIN" ] || [ "$m" -gt 255 ]; then
+                    warn "zone '$item': mode must be low, high, bios or $PWM_MIN..255"; return 1
                 fi ;;
         esac
         if [ "$t" -le "$prev" ]; then

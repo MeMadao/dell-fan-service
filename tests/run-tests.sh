@@ -89,7 +89,7 @@ got="$(zones_of "$out")"
 
 # --- config validation -------------------------------------------------------
 for bad in 'ZONES="0:low 70:off"' 'ZONES="0:low 70:0"' 'ZONES="0:low 80:bios 70:high"' \
-           'ZONES="0:low 70:fast"' 'ZONES="0:300"' 'ZONES=""' 'INTERVAL=0' 'HYST=-1'; do
+           'ZONES="0:low 70:fast"' 'ZONES="0:300"' 'ZONES="0:1"' 'ZONES="0:63"' 'ZONES=""' 'INTERVAL=0' 'HYST=-1'; do
     setup
     conf "$bad"
     out="$(run check)"; rc=$?
