@@ -1,0 +1,74 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Oldest supported release: the package also installs on Debian 13 / PVE 9.
+    container: debian:12
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential debhelper lintian shellcheck git ca-certificates
+
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          deb="$(dpkg-parsechangelog -S Version)"
+          bin="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' src/dell-fan-service)"
+          echo "tag=$tag changelog=$deb script=$bin"
+          [ "$tag" = "$deb" ] && [ "$tag" = "$bin" ]
+
+      - name: Shellcheck
+        run: shellcheck -x src/dell-fan-service tests/run-tests.sh
+
+      - name: Build package (runs the tests)
+        run: dpkg-buildpackage -us -uc -b
+
+      - name: Lintian
+        run: lintian --allow-root --fail-on error ../*.deb
+
+      - name: Collect files
+        run: |
+          mkdir dist
+          cp ../*.deb dist/
+          cd dist
+          sha256sum -- *.deb > SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: deb
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: deb
+          path: dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
