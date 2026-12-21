@@ -1,0 +1,52 @@
+.TH DELL-FAN-SERVICE 8 "December 2026" "dell-fan-service 1.0.0" "System Administration"
+.SH NAME
+dell-fan-service \- stepped fan control for Dell systems via dell-smm-hwmon
+.SH SYNOPSIS
+.B dell-fan-service
+.RI [ command ]
+.SH DESCRIPTION
+.B dell-fan-service
+maps CPU temperature zones to the discrete fan states that Dell SMM accepts
+(low, high) or to automatic BIOS control. It is meant for machines such as the
+OptiPlex 3080/3090 Micro, whose BIOS keeps the fan at a high idle speed.
+.PP
+Fan control is returned to the BIOS when a zone says so, when the temperature
+cannot be read, and whenever the program stops.
+.SH COMMANDS
+.TP
+.B run
+Run the control loop. This is what the systemd service starts.
+.TP
+.B status
+Show CPU temperature, fan speed, whether manual control is supported and the
+active zone.
+.TP
+.B probe
+Measure fan speed in the low and high states. The service must be stopped.
+.TP
+.B restore
+Give fan control back to the BIOS.
+.TP
+.B check
+Validate the configuration and detect the sensors.
+.TP
+.B version
+Print the version.
+.SH FILES
+.TP
+.I /etc/dell-fan-service.conf
+Zones, hysteresis and polling interval. Reload with
+.BR "systemctl reload dell-fan-service" .
+.TP
+.I /etc/modprobe.d/dell-fan-service.conf
+Module options for dell-smm-hwmon.
+.TP
+.I /run/dell-fan-service/state
+Active zone, written by the running service.
+.SH EXIT STATUS
+.B 3
+means unsupported hardware or an invalid configuration; the service does not
+restart in that case.
+.SH SEE ALSO
+.BR sensors (1),
+.BR systemctl (1)

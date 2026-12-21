@@ -1,0 +1,23 @@
+[Unit]
+Description=Stepped fan control for Dell systems (dell-smm-hwmon)
+Documentation=man:dell-fan-service(8)
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe dell-smm-hwmon ignore_dmi=1 restricted=0
+ExecStart=/usr/sbin/dell-fan-service run
+ExecReload=/bin/kill -HUP $MAINPID
+ExecStopPost=/usr/sbin/dell-fan-service restore
+Restart=on-failure
+RestartSec=10
+# exit code 3: unsupported hardware or invalid config, restarting won't help
+RestartPreventExitStatus=3
+RuntimeDirectory=dell-fan-service
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

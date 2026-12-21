@@ -1,0 +1,419 @@
+#!/bin/bash
+# dell-fan-service — stepped fan control for Dell systems via dell-smm-hwmon.
+#
+# Dell SMM accepts only discrete fan states (off / low / high), not arbitrary
+# PWM duty or RPM. This daemon maps CPU temperature zones to those states and
+# hands control back to the BIOS when a zone says so, on any error and on exit.
+#
+# SPDX-License-Identifier: MIT
+
+set -o pipefail
+
+VERSION="1.0.0"
+PROG="dell-fan-service"
+
+CONFIG="${DFS_CONFIG:-/etc/dell-fan-service.conf}"
+HWMON_ROOT="${DFS_HWMON_ROOT:-/sys/class/hwmon}"
+STATE_DIR="${DFS_STATE_DIR:-/run/dell-fan-service}"
+
+# Exit code for problems a restart cannot fix (unsupported hardware, bad
+# config). The systemd unit lists it in RestartPreventExitStatus.
+EXIT_FATAL=3
+
+# ---- defaults (overridden by the config file) -------------------------------
+ZONES="0:low 70:bios 80:high"
+HYST=8
+INTERVAL=10
+LOW_MAX_RPM=1600
+TEMP_SENSOR=""
+
+PWM_LOW=128
+PWM_HIGH=255
+
+# ---- runtime state ----------------------------------------------------------
+FAN=""            # dell_smm hwmon directory
+TEMP_FILE=""      # millidegree temperature input
+declare -a Z_THR=() Z_MODE=()
+CUR=-1            # index of the active zone, -1 = none yet
+MANUAL=0          # 1 while BIOS automatic control is disabled by us
+T=0               # last CPU temperature, °C
+RELOAD=0
+SLEEP_PID=""
+
+log()  { echo "$*"; }
+warn() { echo "warning: $*" >&2; }
+die()  { echo "error: $*" >&2; exit "${2:-$EXIT_FATAL}"; }
+
+usage() {
+    cat <<EOF
+Usage: $PROG [command]
+
+Commands:
+  run        run the control loop (used by the systemd service)
+  status     show temperature, fan speed and the active zone
+  probe      measure RPM of the low and high states (service must be stopped)
+  restore    give fan control back to the BIOS
+  check      validate the config file and detect sensors
+  version    print version
+  help       show this help
+
+Config: $CONFIG
+EOF
+}
+
+# ---- config -----------------------------------------------------------------
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# Parse KEY=VALUE lines without sourcing the file.
+load_config() {
+    [ -r "$CONFIG" ] || return 0
+    local line key val n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line%%#*}"
+        line="$(trim "$line")"
+        [ -z "$line" ] && continue
+        if [[ ! "$line" =~ ^([A-Z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            warn "$CONFIG:$n: cannot parse line, ignored"
+            continue
+        fi
+        key="${BASH_REMATCH[1]}"
+        val="$(trim "${BASH_REMATCH[2]}")"
+        val="${val#\"}"; val="${val%\"}"
+        val="${val#\'}"; val="${val%\'}"
+        case "$key" in
+            ZONES|HYST|INTERVAL|LOW_MAX_RPM|TEMP_SENSOR) printf -v "$key" '%s' "$val" ;;
+            *) warn "$CONFIG:$n: unknown key $key, ignored" ;;
+        esac
+    done < "$CONFIG"
+}
+
+is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+# Validate settings and fill Z_THR / Z_MODE. Returns 1 on error, leaving the
+# previous zone table untouched.
+parse_zones() {
+    local -a thr=() mode=()
+    local item t m prev=-1
+
+    is_uint "$HYST"        || { warn "HYST must be a non-negative integer"; return 1; }
+    if ! is_uint "$INTERVAL" || [ "$INTERVAL" -lt 1 ]; then
+        warn "INTERVAL must be an integer >= 1"; return 1
+    fi
+    is_uint "$LOW_MAX_RPM" || { warn "LOW_MAX_RPM must be a non-negative integer"; return 1; }
+
+    for item in $ZONES; do
+        if [[ ! "$item" =~ ^([0-9]+):([a-z0-9]+)$ ]]; then
+            warn "bad zone '$item' (expected TEMP:MODE, e.g. 70:bios)"; return 1
+        fi
+        t="${BASH_REMATCH[1]}"; m="${BASH_REMATCH[2]}"
+        case "$m" in
+            low)  m=$PWM_LOW ;;
+            high) m=$PWM_HIGH ;;
+            bios) ;;
+            off|0)
+                warn "zone '$item': stopping the fan is not allowed"; return 1 ;;
+            *)
+                if ! is_uint "$m" || [ "$m" -gt 255 ]; then
+                    warn "zone '$item': mode must be low, high, bios or 1..255"; return 1
+                fi ;;
+        esac
+        if [ "$t" -le "$prev" ]; then
+            warn "zone thresholds must be strictly increasing ('$item')"; return 1
+        fi
+        prev=$t
+        thr+=("$t"); mode+=("$m")
+    done
+    [ "${#thr[@]}" -gt 0 ] || { warn "ZONES is empty"; return 1; }
+
+    Z_THR=("${thr[@]}")
+    Z_MODE=("${mode[@]}")
+    return 0
+}
+
+mode_name() {
+    case "$1" in
+        bios) echo "bios" ;;
+        "$PWM_LOW") echo "low" ;;
+        "$PWM_HIGH") echo "high" ;;
+        *) echo "pwm $1" ;;
+    esac
+}
+
+# ---- hardware ---------------------------------------------------------------
+
+find_hwmon() {
+    local f
+    for f in "$HWMON_ROOT"/hwmon*/name; do
+        [ -r "$f" ] || continue
+        if [ "$(cat "$f" 2>/dev/null)" = "$1" ]; then
+            dirname "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_fan() {
+    FAN="$(find_hwmon dell_smm)" \
+        || die "dell_smm hwmon not found (is the dell-smm-hwmon module loaded?)"
+    [ -e "$FAN/pwm1_enable" ] \
+        || die "$FAN/pwm1_enable is missing: this machine does not allow disabling BIOS fan control"
+}
+
+detect_temp() {
+    if [ -n "$TEMP_SENSOR" ]; then
+        TEMP_FILE="$TEMP_SENSOR"
+    else
+        local cpu
+        cpu="$(find_hwmon coretemp)" || die "coretemp hwmon not found; set TEMP_SENSOR in $CONFIG"
+        TEMP_FILE="$cpu/temp1_input"
+    fi
+    [ -r "$TEMP_FILE" ] || die "temperature input $TEMP_FILE is not readable"
+}
+
+# Sets global T (°C). Returns 1 if the sensor cannot be read.
+read_temp() {
+    if [ -n "${DFS_TEST_TEMPS+x}" ]; then
+        # test hook: consume temperatures from a space separated list
+        local first rest
+        read -r first rest <<<"$DFS_TEST_TEMPS"
+        [ -z "$first" ] && return 2
+        DFS_TEST_TEMPS="$rest"
+        T="$first"
+        return 0
+    fi
+    local raw
+    raw="$(cat "$TEMP_FILE" 2>/dev/null)" || return 1
+    is_uint "$raw" || return 1
+    T=$((raw / 1000))
+}
+
+read_rpm() {
+    local r
+    r="$(cat "$FAN/fan1_input" 2>/dev/null)" || return 1
+    is_uint "$r" || return 1
+    echo "$r"
+}
+
+set_bios() {
+    [ -n "$FAN" ] && echo 2 > "$FAN/pwm1_enable" 2>/dev/null
+    MANUAL=0
+}
+
+set_pwm() {
+    if [ "$MANUAL" != 1 ]; then
+        echo 1 > "$FAN/pwm1_enable" || return 1
+        MANUAL=1
+    fi
+    echo "$1" > "$FAN/pwm1"
+}
+
+write_state() {
+    [ -d "$STATE_DIR" ] || return 0
+    {
+        echo "zone=$CUR"
+        echo "mode=$1"
+        echo "temp=$T"
+        echo "since=$(date '+%F %T')"
+    } > "$STATE_DIR/state" 2>/dev/null
+}
+
+apply_zone() {
+    local m="${Z_MODE[$1]}" name
+    name="$(mode_name "$m")"
+    if [ "$m" = bios ]; then
+        set_bios
+    elif ! set_pwm "$m"; then
+        warn "cannot set fan state, giving control to BIOS"
+        set_bios
+        CUR=-1
+        return 1
+    fi
+    CUR=$1
+    log "CPU ${T}C -> zone $1 (${Z_THR[$1]}C+, $name)"
+    write_state "$name"
+}
+
+# ---- commands ---------------------------------------------------------------
+
+shutdown() {
+    [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+    set_bios
+    rm -f "$STATE_DIR/state" 2>/dev/null
+    log "stopped, fan control returned to BIOS"
+    exit 0
+}
+
+reload_config() {
+    local o_z="$ZONES" o_h="$HYST" o_i="$INTERVAL" o_l="$LOW_MAX_RPM"
+    load_config
+    if parse_zones; then
+        log "config reloaded: ZONES=\"$ZONES\" HYST=$HYST INTERVAL=$INTERVAL"
+        CUR=-1     # re-evaluate from scratch on the next tick
+    else
+        warn "new config is invalid, keeping the previous one"
+        ZONES="$o_z"; HYST="$o_h"; INTERVAL="$o_i"; LOW_MAX_RPM="$o_l"
+    fi
+}
+
+cmd_run() {
+    load_config
+    parse_zones || die "invalid configuration in $CONFIG"
+    detect_fan
+    [ -n "${DFS_TEST_TEMPS+x}" ] || detect_temp
+
+    trap shutdown TERM INT
+    trap 'RELOAD=1' HUP
+
+    log "$PROG $VERSION started: fan=$FAN temp=${TEMP_FILE:-test} ZONES=\"$ZONES\" HYST=$HYST INTERVAL=$INTERVAL"
+
+    local z i rc rpm
+    while :; do
+        if [ "$RELOAD" = 1 ]; then
+            RELOAD=0
+            reload_config
+        fi
+
+        read_temp; rc=$?
+        if [ "$rc" = 2 ]; then
+            shutdown                               # test hook exhausted
+        elif [ "$rc" != 0 ]; then
+            if [ "$CUR" != -1 ] || [ "$MANUAL" = 1 ]; then
+                warn "cannot read temperature from $TEMP_FILE, giving control to BIOS"
+                set_bios
+                CUR=-1
+            fi
+        else
+            z=0
+            for i in "${!Z_THR[@]}"; do
+                [ "$T" -ge "${Z_THR[$i]}" ] && z=$i
+            done
+
+            if [ "$CUR" -lt 0 ] || [ "$z" -gt "$CUR" ]; then
+                apply_zone "$z"                    # heating up: switch at once
+            elif [ "$z" -lt "$CUR" ] && [ "$T" -le $(( Z_THR[CUR] - HYST )) ]; then
+                apply_zone "$z"                    # cooled down with margin
+            elif [ "${Z_MODE[$CUR]}" = "$PWM_LOW" ] && [ "$LOW_MAX_RPM" -gt 0 ]; then
+                if rpm="$(read_rpm)" && [ "$rpm" -gt "$LOW_MAX_RPM" ]; then
+                    log "fan at ${rpm} rpm in low state, re-applying low"
+                    set_pwm "$PWM_LOW"
+                fi
+            fi
+        fi
+
+        if [ -n "${DFS_TEST_TEMPS+x}" ]; then
+            continue
+        fi
+        sleep "$INTERVAL" &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID" 2>/dev/null
+        kill "$SLEEP_PID" 2>/dev/null
+        SLEEP_PID=""
+    done
+}
+
+cmd_restore() {
+    FAN="$(find_hwmon dell_smm)" || return 0
+    [ -e "$FAN/pwm1_enable" ] || return 0
+    set_bios
+    rm -f "$STATE_DIR/state" 2>/dev/null
+    return 0
+}
+
+cmd_status() {
+    load_config
+    local fan cpu rpm active="unknown"
+    if command -v systemctl >/dev/null 2>&1; then
+        active="$(systemctl is-active "$PROG" 2>/dev/null)"
+    fi
+    echo "service:     ${active:-unknown}"
+
+    if [ -n "$TEMP_SENSOR" ]; then
+        cpu="$TEMP_SENSOR"
+    elif cpu="$(find_hwmon coretemp)"; then
+        cpu="$cpu/temp1_input"
+    fi
+    if [ -n "$cpu" ] && [ -r "$cpu" ]; then
+        echo "cpu temp:    $(( $(cat "$cpu") / 1000 ))C"
+    else
+        echo "cpu temp:    n/a"
+    fi
+
+    if fan="$(find_hwmon dell_smm)"; then
+        rpm="$(cat "$fan/fan1_input" 2>/dev/null)"
+        echo "fan:         ${rpm:-n/a} rpm"
+        if [ -e "$fan/pwm1_enable" ]; then
+            echo "control:     supported ($fan)"
+        else
+            echo "control:     NOT supported (no pwm1_enable)"
+        fi
+    else
+        echo "fan:         dell_smm hwmon not found"
+    fi
+
+    if [ -r "$STATE_DIR/state" ]; then
+        local s_zone s_mode s_since
+        s_zone="$(sed -n 's/^zone=//p' "$STATE_DIR/state")"
+        s_mode="$(sed -n 's/^mode=//p' "$STATE_DIR/state")"
+        s_since="$(sed -n 's/^since=//p' "$STATE_DIR/state")"
+        echo "active zone: $s_zone ($s_mode) since $s_since"
+    fi
+    echo "zones:       $ZONES (hysteresis ${HYST}C)"
+}
+
+cmd_check() {
+    load_config
+    if parse_zones; then
+        echo "config:      OK ($CONFIG)"
+    else
+        echo "config:      INVALID ($CONFIG)"
+        return "$EXIT_FATAL"
+    fi
+    local i
+    for i in "${!Z_THR[@]}"; do
+        printf '  zone %d: from %3sC  %s\n' "$i" "${Z_THR[$i]}" "$(mode_name "${Z_MODE[$i]}")"
+    done
+    ( detect_fan; echo "fan:         $FAN (pwm1_enable present)" ) || return "$EXIT_FATAL"
+    ( detect_temp; echo "temperature: $TEMP_FILE" ) || return "$EXIT_FATAL"
+}
+
+cmd_probe() {
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$PROG"; then
+        die "stop the service first: systemctl stop $PROG" 1
+    fi
+    detect_fan
+    trap 'set_bios; echo; echo "interrupted, fan control returned to BIOS"; exit 130' INT TERM
+    local v rpm
+    echo "BIOS:  $(read_rpm || echo n/a) rpm"
+    for v in "$PWM_LOW" "$PWM_HIGH"; do
+        set_pwm "$v" || { set_bios; die "cannot set pwm $v" 1; }
+        sleep 8
+        rpm="$(read_rpm || echo n/a)"
+        printf '%-5s  %s rpm (pwm %s)\n' "$(mode_name "$v"):" "$rpm" "$v"
+    done
+    set_bios
+    echo "fan control returned to BIOS"
+}
+
+main() {
+    local cmd="${1:-run}"
+    case "$cmd" in
+        run)              cmd_run ;;
+        status)           cmd_status ;;
+        probe)            cmd_probe ;;
+        restore)          cmd_restore ;;
+        check)            cmd_check ;;
+        version|--version|-V) echo "$PROG $VERSION" ;;
+        help|--help|-h)   usage ;;
+        *)                usage >&2; exit 2 ;;
+    esac
+}
+
+main "$@"

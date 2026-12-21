@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+# Keep systemd/ as the single source of the unit file; dh_installsystemd
+# picks it up from debian/<package>.service and installs it in the right
+# place for the target release.
+override_dh_installsystemd:
+	cp systemd/dell-fan-service.service debian/dell-fan-service.service
+	dh_installsystemd
+	rm -f debian/dell-fan-service.service

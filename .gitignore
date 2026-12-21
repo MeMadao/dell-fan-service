@@ -1,0 +1,13 @@
+# debhelper build output
+debian/.debhelper/
+debian/dell-fan-service/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+debian/dell-fan-service.service
+
+# built packages (dpkg-buildpackage writes them to ../, but just in case)
+*.deb
+*.buildinfo
+*.changes
